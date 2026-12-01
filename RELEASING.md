@@ -5,13 +5,16 @@
 
 ## 發布流程
 
-發布由 **打 release tag** 觸發(見 `.github/workflows/publish.yml`):
+發布由 **打 release tag** 觸發(見 `.github/workflows/publish.yml`)。
+發版以 `develop` 為主:tag 打在 `origin/develop` 最新 commit,不需要先合併到 `master`;`master` 只是備存分支,不參與發版。
+建議用 `/release <版號>`(`.claude/skills/release/SKILL.md`)發版,它會寫好改版說明並在 develop 上打 tag。
 
-1. 確認要發的版本(套件版號慣例:`1.52.0.x`,其中 `1.52.0` 對齊內含的 eSpeak NG 版本,第 4 碼為打包修訂)。
-2. 打並推 tag,格式 `release-vX.Y.Z[.W]` 或 `release-X.Y.Z[.W]`,例如:
+1. 確認要發的版本(套件版號一律三碼 `X.Y.Z` 正式版,例如 `1.0.2`,一直往上發,沒有 beta / pre-release。內含的 eSpeak NG 上游來源版本是 `1.52.0`,那不是套件版號,不用來打 tag)。
+2. 在 `origin/develop` 最新 commit 打並推 tag,格式一律 `release-vX.Y.Z`,例如:
    ```
-   git tag release-v1.52.0.3
-   git push origin release-v1.52.0.3
+   git fetch origin develop
+   git tag release-v1.0.2 origin/develop
+   git push origin release-v1.0.2
    ```
 3. CI(`windows-latest`)會:
    - 以 Native AOT 重建 `IpevoEspeakNgProvider` → 更新 `espeak-ng/IpevoEspeakNgProvider.exe`
@@ -35,7 +38,7 @@
 1. **確認 org Base permissions**(Org → Member privileges)。若為 `Write`,則**所有 org 成員**預設都能 push 本 repo;握有發布 key 的 repo 建議收緊(改成 Read,再用 team 授予特定人 write)。
 2. **write / 維護權限只給核心維護者**(個人或 team),不要全組織。
 3. **Tag protection / Ruleset**:限制只有維護者能建立 `release*` tag(發布的實際觸發點)。
-4. **Branch protection(main)**:要求 PR review、要求 CI 通過、限制直接 push。
+4. **Branch protection(`develop`、`master`)**:要求 PR review、要求 CI 通過、限制直接 push。發版 tag 打在 `develop` 上;`master` 只是備存分支,不參與發版。
 5. **Actions → Fork PR workflows**:對 outside collaborators 開啟「Require approval to run workflows」。
 
 ## 不要做(會漏 key 或破壞合規)
