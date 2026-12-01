@@ -1,6 +1,6 @@
 ---
 name: release
-description: 發版改版說明助手；以 `/release <版號或 tag>` 叫用，替這一版寫給非工程人員看的白話改版說明（每個 tag 都是正式版，一份清單，範圍為上一個 release tag 之後到本版），內容依範圍內所有 commit 實際做的事歸納成白話句子（含 CI、文件、測試、AI 規則等開發流程的變動，不區分收不收錄；PR 與 issue 只當輔助資料），寫好後逐句判斷，屬 RD 的程式架構維護或開發流程的句子開頭加 `[RD] ` 並排在最後，最後才在句尾標上相關 issue。tag 不存在時，使用者確認說明後在 origin/master 最新 commit 打附註 tag 並 push，CI 推送 NuGet 後會以 tag 說明當 Release 內文；tag 已存在時，使用者確認後以 `gh release edit`（草稿 Release 的 tag 名顯示為 `untagged-…` 時改以 release id 寫入）換掉 Release 上方的說明或提醒行，下方自動 PR 區依 CI 同一規則重產（GitHub 自動產生的舊格式內文也一併改成新格式）。要發版打 tag、要寫或重寫改版說明、Release 內文出現「改版說明尚未產生，請執行 `/release <tag>`」時使用。
+description: 發版改版說明助手；以 `/release <版號或 tag>` 叫用，替這一版寫給非工程人員看的白話改版說明（每個 tag 都是正式版，一份清單，範圍為上一個 release tag 之後到本版），內容依範圍內所有 commit 實際做的事歸納成白話句子（含 CI、文件、測試、AI 規則等開發流程的變動，不區分收不收錄；PR 與 issue 只當輔助資料），寫好後逐句判斷，屬 RD 的程式架構維護或開發流程的句子開頭加 `[RD] ` 並排在最後，最後才在句尾標上相關 issue。tag 不存在時，使用者確認說明後在 origin/develop 最新 commit 打附註 tag 並 push，CI 推送 NuGet 後會以 tag 說明當 Release 內文；tag 已存在時，使用者確認後以 `gh release edit`（草稿 Release 的 tag 名顯示為 `untagged-…` 時改以 release id 寫入）換掉 Release 上方的說明或提醒行，下方自動 PR 區依 CI 同一規則重產（GitHub 自動產生的舊格式內文也一併改成新格式）。要發版打 tag、要寫或重寫改版說明、Release 內文出現「改版說明尚未產生，請執行 `/release <tag>`」時使用。
 ---
 
 # 發版改版說明
@@ -35,12 +35,13 @@ CI 產出的 Release 內文格式（本 skill 寫入與重刷都以此為準）�
 - args 是 tag：去掉開頭的 `release-v` 或 `release-`（正則 `^release-v?`）取版號；args 是版號就直接用。
 - 版號整個字串須符合 `\A[0-9]+\.[0-9]+\.[0-9]+\z`（三碼），否則停下回報格式不合法（不修剪、不猜、不補碼）。
 - 每個 tag 都是正式版，沒有 beta。新 tag 名一律是 `release-v<版號>`。
+- 發版以 `develop` 為主：新 tag 一律打在 `origin/develop` 最新 commit，不需要先合併到 `master`。`master` 現在只是備存分支，不參與發版。既有舊 tag 可能打在 `master` 上（`release-v1.0.0`、`release-v1.0.1` 指向的 commit 同時在 `origin/master` 與 `origin/develop` 上），判斷上一個 tag 與 ancestor 檢查時舊 tag 在其中之一上即可；新 tag 只能在 `develop` 上。
 - tag 的三碼版號（例 `release-v1.0.1`）是本 repo NuGet 套件的版號；四碼（例 `1.52.0.x`）是 espeak-ng 上游來源的版號，不用來打 tag。`/release` 只接受三碼。
 - 比較版號時逐碼比數值。比較既有 tag 時，tag 名解析規則同 `publish.yml`「組合 Release 內文」：去掉 `^release-v?` 後須為三碼或四碼（CI 的「從 tag 取出版號」也接受四碼），三碼補 `.0` 後以四碼比較；解析不了的 tag 略過並記入「給 RD 的附註」。
 
 ## 2. 取得最新狀態並判斷模式
 
-1. `git fetch --no-tags origin '+refs/heads/master:refs/remotes/origin/master'`（不帶 tag，本機 tag 不變）。
+1. `git fetch --no-tags origin '+refs/heads/develop:refs/remotes/origin/develop' '+refs/heads/master:refs/remotes/origin/master'`（不帶 tag，本機 tag 不變；`master` 只用來接受打在 master 上的舊 tag）。
 2. `git ls-remote --tags origin 'refs/tags/release*'` 取得遠端所有 release tag 與其 commit（`^{}` 那一行是附註 tag 指向的 commit）。以下「tag 存在」一律指遠端存在。
 3. 決定 tag 名：
    - args 是 tag：就用它。
@@ -52,9 +53,9 @@ CI 產出的 Release 內文格式（本 skill 寫入與重刷都以此為準）�
      - 本機已有同名 tag：停下回報，不產出。
      - 已有該 tag 名的 Release（tag 被刪但 Release 還在），且其中任何一個已發佈（`draft` 為 false）：停下回報，不產出、不刪除。
      - 已有該 tag 名的 Release，且全部是草稿：繼續建 tag 模式，記下這些草稿的 `id`（步驟 7 打 tag 前刪除）。
-     - 終點為 `origin/master` 最新 commit（`git rev-parse origin/master`），不管本機目前分支。
+     - 終點為 `origin/develop` 最新 commit（`git rev-parse origin/develop`），不管本機目前分支。
    - **重刷模式**（tag 已存在）：
-     - 終點為 tag 指向的 commit。`git merge-base --is-ancestor <終點> origin/master` 不成立（含 commit 不在本機）：停下回報「tag 不在 master 上」，不產出。
+     - 終點為 tag 指向的 commit。`git merge-base --is-ancestor <終點> origin/develop` 與 `git merge-base --is-ancestor <終點> origin/master` 都不成立（含 commit 不在本機）：停下回報「tag 不在 develop 或 master 上」，不產出（打在 master 上的舊 tag 可接受）。
      - 找不到該 tag 的 Release：告知「Release 還沒建好（CI 可能還在跑），請稍後再叫用 `/release <tag>`」後結束，不等待、不產出。
 
 ## 3. 找上一個 tag
@@ -63,7 +64,7 @@ CI 產出的 Release 內文格式（本 skill 寫入與重刷都以此為準）�
 
 - **上一個 tag**：步驟 2 列出的遠端 release tag 依步驟 1 規則解析，版號小於本版的最大者。tag 已刪除就不在列表中，自然取更早的 tag。
 - **沒有上一個 tag**（本版是第一個 release tag）：從專案的第一個 commit 起算。改版說明不另加說明行。
-- **上一個 tag 的 commit**：該 tag 指向的 commit（附註 tag 取 `^{}` 那一行）。
+- **上一個 tag 的 commit**：該 tag 指向的 commit（附註 tag 取 `^{}` 那一行）。該 commit 須在 `origin/develop` 或 `origin/master` 其中之一上（同步驟 2.5 的 ancestor 檢查；打在 master 上的舊 tag 可接受），都不在就停下回報。
 
 ## 4. 範圍內的 commit、PR 與 issue
 
@@ -74,7 +75,7 @@ CI 產出的 Release 內文格式（本 skill 寫入與重刷都以此為準）�
 3. 依 PR 分組（只為了理解與找 issue，不影響範圍）：
    - `gh pr list --state merged --limit 1000 --json number,title,mergeCommit,baseRefName,headRefName,closingIssuesReferences`；筆數等於上限時加大上限重抓。`mergeCommit` 在範圍內的 PR 為範圍內的 PR。
    - PR 的 commit：`mergeCommit` 有兩個 parent 時為 `git rev-list <mergeCommit>^1..<mergeCommit>^2`，只有一個 parent（squash 或 rebase 合併）時就是 `mergeCommit` 本身。
-   - 發版合併 PR（`headRefName` 為 `develop`、`baseRefName` 為 `master`）與同步回 develop 的 PR（`headRefName` 為 `master`、`baseRefName` 為 `develop`）不當成一組，其中的 commit 已屬各別 PR。
+   - 發版合併 PR（`headRefName` 為 `develop`、`baseRefName` 為 `master`）與同步回 develop 的 PR（`headRefName` 為 `master`、`baseRefName` 為 `develop`）不當成一組，其中的 commit 已屬各別 PR。這類 PR 只在舊歷史中出現；`master` 現在只是備存分支，發版不再經過它。
    - 不屬任何 PR 的 commit（直接推上分支的）各自成一組，一樣要讀。
    - merge commit 只用來分組（其訊息含 PR 編號與分支名），內容看被合併進來的 commit。
 4. 弄清楚每個 commit 實際改了什麼：先讀 commit 訊息；訊息不足以判斷（例如只寫「修正」「調整」「WIP」，或看不出影響套件行為還是只影響開發流程）時，看 `git show --stat <commit>`，必要時看該 commit 對應檔案的 diff 內容。PR 標題與內文（`gh pr view <編號> --json title,body`）可輔助理解，但與 commit 實際內容不符時以 commit 為準。
@@ -126,7 +127,7 @@ CI 產出的 Release 內文格式（本 skill 寫入與重刷都以此為準）�
 
 ### 建 tag 模式
 
-1. 再 fetch 一次（同步驟 2.1）；`origin/master` 最新 commit 與步驟 2 的終點不同時停下回報（範圍已變，請重新叫用），不打 tag。
+1. 再 fetch 一次（同步驟 2.1）；`origin/develop` 最新 commit 與步驟 2 的終點不同時停下回報（範圍已變，請重新叫用），不打 tag。
 2. 有步驟 2 記下的同名草稿時，逐一刪除：`gh api -X DELETE repos/{owner}/{repo}/releases/<id>`；再列一次全部 Release（同步驟 2.4），確認該 tag 名的 Release 已不存在。刪除失敗或仍存在就停下回報，不打 tag。
 3. `git tag -a <tag> <終點 commit> --cleanup=verbatim -F <暫存檔>`。一律加 `--cleanup=verbatim`：預設的 strip 會刪掉 `#` 開頭的行（Markdown 標題、`#12` 開頭的行）。
 4. 以 `git cat-file -p <tag>` 確認 tag 說明與暫存檔相同；不同就停下回報，不 push。
