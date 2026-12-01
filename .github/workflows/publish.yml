@@ -27,7 +27,8 @@ on:
 
 permissions:
   packages: write
-  contents: read
+  # 建立 GitHub Release 需要寫入權限
+  contents: write
 
 jobs:
   build:
@@ -95,3 +96,138 @@ jobs:
             Write-Host "Pushing package: $($file.Name) [Size: $("{0:N2} MB" -f ($file.Length / 1MB))]"
             dotnet nuget push $file.FullName --source "https://nuget.pkg.github.com/$env:GITHUB_REPOSITORY_OWNER/index.json" --api-key "${{ secrets.NUGET_PAT }}" --skip-duplicate
           }
+
+      # ===== 以下建立 GitHub Release 的步驟只在 tag push 且版號合法時執行，workflow_dispatch 不建 =====
+
+      # 組合 Release 內文寫成暫存檔，路徑以 body_path 輸出給下一步；只呼叫 GitHub API，不呼叫 AI、不用額外 secret
+      # 該 tag 已有 Release（含草稿）且內文不是空白時不組內文、輸出空路徑，下一步就沿用原內文（CI 重跑不追加、不覆蓋）
+      # tag 說明以 API 讀取，不依賴 checkout：說明去頭尾空白後非空就放最上方；說明為空或一般 tag 時第一行放提醒，請發版者執行 /release
+      # 自動 PR 區由 generate-notes API 產生（只產生不寫入），以 <!-- auto-pr-list --> 標記開頭，/release 重刷時以此標記為界，換掉標記之上的說明並依同一規則重產 PR 區
+      # 本 repo 每個 tag 都是正式版：PR 區是一份由舊到新的清單，整份收進一個 <details>，summary 為「PR 清單（v<本版>）」；
+      # 範圍為上一個 release tag（版號比本版小的最大者）之後到本版，沒有上一個 tag 時從專案開頭算，同 /release 步驟 3
+      # 任一 API 呼叫失敗就讓這一步失敗，不建 Release；log 只印走哪個分支，不印說明與清單內容
+      - name: 組合 Release 內文
+        id: release-body
+        if: ${{ env.VERSION != '' && github.event_name == 'push' && github.ref_type == 'tag' }}
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headers = @{
+            Authorization = "Bearer $env:GITHUB_TOKEN"
+            Accept = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          $repoApi = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY"
+
+          # 草稿不會出現在 releases/tags/<tag>，所以列出全部 Release（含草稿）再比對 tag 名（大小寫須相符）；兩層 foreach 把分頁攤平
+          # 同一 tag 有多個 Release 時比照 softprops/action-gh-release 的挑法：已發佈優先，其次 id 最小，判斷的就是下一步會更新的那一個
+          $pages = Invoke-RestMethod -Uri "$repoApi/releases?per_page=100" -Headers $headers -FollowRelLink
+          $existing = @(foreach ($page in $pages) { foreach ($release in $page) { if ($release.tag_name -ceq $env:TAG_NAME) { $release } } }) |
+            Sort-Object -Property draft, id | Select-Object -First 1
+
+          if ($null -ne $existing -and -not [string]::IsNullOrWhiteSpace($existing.body)) {
+            Write-Host "Release for $env:TAG_NAME already has a body, keep it unchanged"
+            "body_path=" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            exit 0
+          }
+
+          # ref 指向 tag 物件才是附註 tag，再讀 tag 物件的說明；一般 tag 直接指向 commit，視為沒有說明
+          $ref = Invoke-RestMethod -Uri "$repoApi/git/ref/tags/$env:TAG_NAME" -Headers $headers
+          $message = ''
+          if ($ref.object.type -eq 'tag') {
+            $message = (Invoke-RestMethod -Uri "$repoApi/git/tags/$($ref.object.sha)" -Headers $headers).message
+          }
+
+          if ([string]::IsNullOrWhiteSpace($message)) {
+            $top = "**改版說明尚未產生，請執行 ``/release $env:TAG_NAME``**"
+            Write-Host "Tag $env:TAG_NAME has no description, body starts with the reminder line"
+          } else {
+            $top = $message.Trim()
+            Write-Host "Tag $env:TAG_NAME has a description, body uses it"
+          }
+
+          # 版號規則同「從 tag 取出版號」步驟：去掉 release-v／release- 前綴後須為三或四碼；比較時三碼補 .0；不合法回傳 $null
+          function ConvertTo-ReleaseVersion([string]$tagName) {
+            $shown = $tagName -replace '^release-v?', ''
+            if ($shown -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?\z') { return $null }
+            $normalized = if ($shown -match '\A[0-9]+\.[0-9]+\.[0-9]+\z') { "$shown.0" } else { $shown }
+            [pscustomobject]@{ Shown = $shown; Number = [version]$normalized }
+          }
+
+          # generate-notes 只產生不寫入；range 為 API 參數（tag_name，可加 previous_tag_name）；PR 區不放 Full Changelog 行，取回後一律拿掉
+          # PR 行改成「* <標題> [#<N>](<PR 網址>)」，拿掉 by @<作者> 與 in <網址>，標題開頭一個「#數字 」也拿掉，其餘原樣保留；格式不符的 * 開頭行原樣保留並記警告（log 只記筆數，不記內容）
+          function Get-PrList([hashtable]$range) {
+            $notes = Invoke-RestMethod -Method Post -Uri "$repoApi/releases/generate-notes" -Headers $headers -ContentType 'application/json' -Body ($range | ConvertTo-Json)
+            $unmatched = 0
+            $lines = foreach ($line in ("$($notes.body)" -replace '(?m)^\*\*Full Changelog\*\*:.*$', '') -split "\r?\n") {
+              if ($line -match '^\* (?<title>.+) by @\S+ in (?<url>https://\S+/pull/(?<number>[0-9]+))\s*$') {
+                "* $($Matches.title -replace '^#[0-9]+\s+', '') [#$($Matches.number)]($($Matches.url))"
+              } else {
+                if ($line.StartsWith('* ')) { $unmatched++ }
+                $line
+              }
+            }
+            if ($unmatched -gt 0) {
+              Write-Host "::warning::$unmatched PR list line(s) from generate-notes did not match '* <title> by @<author> in <url>' and were kept as is"
+            }
+            return ($lines -join "`n").Trim()
+          }
+
+          # 取 generate-notes 內文中 What's Changed 段的 PR 行（* 開頭），遇到下一個 ## 標題（例如 New Contributors）就停
+          function Select-PrLines([string]$list) {
+            $inSection = $false
+            foreach ($line in $list -split "\r?\n") {
+              if ($line -match "^## What's Changed") { $inSection = $true; continue }
+              if ($line -match '^## ') { $inSection = $false; continue }
+              if ($inSection -and $line.StartsWith('* ')) { $line }
+            }
+          }
+
+          # 上一個 tag：遠端 release 開頭的 tag 中，版號（解析規則同上）比本版小的最大者；沒有時 generate-notes 只帶 tag_name，從專案開頭算
+          $current = ConvertTo-ReleaseVersion $env:TAG_NAME
+          $tagPages = Invoke-RestMethod -Uri "$repoApi/git/matching-refs/tags/release" -Headers $headers -FollowRelLink
+          $previous = @(foreach ($page in $tagPages) {
+            foreach ($tagRef in $page) {
+              $tagName = $tagRef.ref -replace '^refs/tags/', ''
+              $parsed = ConvertTo-ReleaseVersion $tagName
+              if ($null -ne $parsed -and $parsed.Number -lt $current.Number) {
+                [pscustomobject]@{ Tag = $tagName; Version = $parsed }
+              }
+            }
+          }) | Sort-Object { $_.Version.Number } | Select-Object -Last 1
+
+          # 只留 What's Changed 段的 PR 行（不含 New Contributors 段）
+          if ($null -eq $previous) {
+            $list = @(Select-PrLines (Get-PrList @{ tag_name = $env:TAG_NAME })) -join "`n"
+            Write-Host "No previous release tag, PR list from the beginning"
+          } else {
+            $list = @(Select-PrLines (Get-PrList @{ tag_name = $env:TAG_NAME; previous_tag_name = $previous.Tag })) -join "`n"
+            Write-Host "PR list from $($previous.Tag)"
+          }
+
+          $marker = '<!-- auto-pr-list -->'
+          $prArea = "$marker`n<details>`n<summary>PR 清單（v$($current.Shown)）</summary>`n`n$($list.Trim())`n`n</details>"
+
+          $body = "$top`n`n$prArea`n"
+
+          $bodyPath = Join-Path $env:RUNNER_TEMP 'release-body.md'
+          [System.IO.File]::WriteAllText($bodyPath, $body, [System.Text.UTF8Encoding]::new($false))
+          "body_path=$bodyPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      # 建立 GitHub Release，只放說明、不附任何檔案（套件已推到 NuGet）；本 repo 每個 tag 都是正式版，一律不標 pre-release 並設為 Latest
+      # 內文取上一步的檔案；上一步輸出空路徑時不帶內文，既有 Release 保留原內文
+      - name: 建立 GitHub Release
+        if: ${{ env.VERSION != '' && github.event_name == 'push' && github.ref_type == 'tag' }}
+        uses: softprops/action-gh-release@v3
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: ${{ github.ref_name }}
+          name: Ipevo.Windows.EspeakNg v${{ env.VERSION }}
+          body_path: ${{ steps.release-body.outputs.body_path }}
+          generate_release_notes: false
+          draft: false
+          prerelease: false
+          make_latest: true
